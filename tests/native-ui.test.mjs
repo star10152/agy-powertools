@@ -1850,6 +1850,92 @@ test('native-panels and native-ui replace raw HTML/SVG title tooltips with theme
 });
 
 
+test('modified chat file clicks open in the default app only for the platform shortcut', async t => {
+  const uri = 'file:///workspace/report.pdf#L10-L20';
+  const cases = [
+    ['Windows Ctrl-click on a response data-uri', { ctrlKey: true, opens: true }],
+    ['Linux Ctrl-click on a user href', { platform: 'linux', ctrlKey: true, message: 'user-input-step', attribute: 'href', opens: true }],
+    ['macOS Cmd-click on a response href', { platform: 'darwin', metaKey: true, attribute: 'href', opens: true }],
+    ['macOS Cmd-click with navigator platform', { platform: undefined, navigatorPlatform: 'MacIntel', metaKey: true, opens: true }],
+    ['macOS Ctrl-click', { platform: 'darwin', ctrlKey: true }],
+    ['Windows Cmd-click', { metaKey: true }],
+    ['Ctrl and Cmd together on Windows', { ctrlKey: true, metaKey: true }],
+    ['Ctrl and Cmd together on macOS', { platform: 'darwin', ctrlKey: true, metaKey: true }],
+    ['plain left click', {}],
+    ['Ctrl and Alt', { ctrlKey: true, altKey: true }],
+    ['Ctrl and Shift', { ctrlKey: true, shiftKey: true }],
+    ['Ctrl and a non-primary button', { ctrlKey: true, button: 1 }],
+    ['file context menu is disabled', { ctrlKey: true, fileContextMenu: false }],
+    ['Powertools is disabled', { ctrlKey: true, enabled: false }],
+    ['file link outside chat', { ctrlKey: true, message: 'file-tree' }],
+    ['web link in chat', { ctrlKey: true, attribute: 'href', linkUri: 'https://example.com/report.pdf' }],
+    ['file.open failure on a user data-uri', { ctrlKey: true, message: 'user-input-step', opens: true, error: '文件或文件夹不存在' }]
+  ];
+
+  for (const [name, params] of cases) {
+    await t.test(name, async subtest => {
+      const {
+        platform, navigatorPlatform = 'Win32', message = 'agent-response', attribute = 'data-uri', linkUri = uri,
+        enabled = true, fileContextMenu = true, opens = false, error,
+        ...mouse
+      } = params;
+      const p = page(true);
+      const calls = [], toasts = [];
+      const settings = { enabled, fileContextMenu };
+      p.context.__agyInitialSettings = settings;
+      p.context.__agyPlatform = platform;
+      p.context.navigator = { platform: navigatorPlatform };
+      p.context.__agyPowertoolsHost = raw => {
+        const req = JSON.parse(raw);
+        if (req.method === 'file.open') calls.push(['file.open', req.uri]);
+        const reply = req.method === 'settings.get' ? settings : req.method === 'file.open' && error ? { error } : { ok: true };
+        queueMicrotask(() => p.context.__agyPowertoolsReceive(req.id, reply));
+      };
+      if (error) {
+        const customizations = { isConnected: true, nextSibling: null, parentElement: { insertBefore(node) { node.isConnected = true; } } };
+        p.document.querySelector = selector => selector === 'a[href="/customizations"]' ? customizations : null;
+        p.context.React = { createElement: (type, props) => ({ type, props }), useEffect: run => run() };
+        p.context.ReactDOM = { createRoot: () => ({ render(tree) { tree.type(tree.props); }, unmount() {} }) };
+        p.context.um = () => payload => toasts.push({ ...payload });
+        p.context.__agyNativeAdapter.wrap = node => node;
+        p.context.__agyNativeAdapter.installPage = () => true;
+        p.context.__agyPanels = () => ({ Page: () => null, Sidebar: () => null, dispose() {} });
+      }
+
+      const clickListeners = new Map();
+      const addEventListener = p.document.addEventListener;
+      p.document.addEventListener = (type, listener, options) => {
+        addEventListener(type, listener);
+        if (type === 'click') clickListeners.set(listener, options);
+      };
+      vm.runInContext(source, p.context);
+      subtest.after(() => p.context.__agyPowertools.dispose());
+
+      const fileSelector = `[data-testid="${message}"] ${attribute === 'href' ? 'a' : ''}[${attribute}^="file://"]`;
+      const link = { getAttribute: key => key === attribute ? linkUri : null };
+      const target = { closest: selectors => linkUri.startsWith('file://') && selectors.split(', ').includes(fileSelector) ? link : null };
+      const event = {
+        target, button: 0, ...mouse,
+        preventDefault() { calls.push('preventDefault'); },
+        stopPropagation() { calls.push('stopPropagation'); },
+        stopImmediatePropagation() { calls.push('stopImmediatePropagation'); }
+      };
+      for (const [listener, options] of clickListeners) {
+        listener(event);
+        if (calls.includes('stopImmediatePropagation')) {
+          assert.equal(options.capture, true);
+          assert.ok(options.signal instanceof AbortSignal);
+          break;
+        }
+      }
+
+      assert.deepEqual(calls, opens ? ['preventDefault', 'stopPropagation', 'stopImmediatePropagation', ['file.open', uri]] : []);
+      await new Promise(resolve => setImmediate(resolve));
+      assert.deepEqual(toasts, error ? [{ title: '打开文件失败', message: error, tag: 'agy-file-action-error' }] : []);
+    });
+  }
+});
+
 test('chat image right-click opens MediaContextMenu with attach, copy, and save actions while ignoring file icons', async () => {
   const listeners = new Map();
   let renderedTree = null;
